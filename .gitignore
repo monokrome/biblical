@@ -1,0 +1,17 @@
+# Rust
+/target/
+Cargo.lock
+
+# Downloaded & generated data
+/lib/
+/data/
+
+# Environment
+*.db
+*.swo
+*.swp
+*~
+
+# Non-git hidden files
+.*
+!.git*
