@@ -7,11 +7,16 @@ use super::{Result, Source, SourceInfo};
 
 pub struct GitSource {
     info: SourceInfo,
+    silent: bool,
 }
 
 impl GitSource {
     pub fn new(info: SourceInfo) -> Self {
-        Self { info }
+        Self { info, silent: false }
+    }
+
+    pub fn new_silent(info: SourceInfo) -> Self {
+        Self { info, silent: true }
     }
 
     pub fn from_url(name: &str, url: &str) -> Self {
@@ -23,18 +28,24 @@ impl GitSource {
                 license: String::new(),
                 format: super::SourceFormat::PlainText,
             },
+            silent: false,
         }
     }
 
     fn clone_with_progress(&self, dest: &Path) -> Result<Repository> {
-        let pb = ProgressBar::new(100);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos:>3}% {msg}")
-                .unwrap()
-                .progress_chars("##-"),
-        );
-        pb.set_message(format!("Cloning {}", self.info.name));
+        let pb = if self.silent {
+            ProgressBar::hidden()
+        } else {
+            let pb = ProgressBar::new(100);
+            pb.set_style(
+                ProgressStyle::default_bar()
+                    .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos:>3}% {msg}")
+                    .unwrap()
+                    .progress_chars("##-"),
+            );
+            pb.set_message(format!("Cloning {}", self.info.name));
+            pb
+        };
 
         let mut callbacks = RemoteCallbacks::new();
         callbacks.transfer_progress(|stats| {
@@ -55,7 +66,9 @@ impl GitSource {
             .fetch_options(fetch_opts)
             .clone(&self.info.url, dest)?;
 
-        pb.finish_with_message(format!("Cloned {}", self.info.name));
+        if !self.silent {
+            pb.finish_with_message(format!("Cloned {}", self.info.name));
+        }
         Ok(repo)
     }
 
@@ -63,8 +76,13 @@ impl GitSource {
         let repo = Repository::open(dest)?;
         let mut remote = repo.find_remote("origin")?;
 
-        let pb = ProgressBar::new_spinner();
-        pb.set_message(format!("Updating {}", self.info.name));
+        let pb = if self.silent {
+            ProgressBar::hidden()
+        } else {
+            let pb = ProgressBar::new_spinner();
+            pb.set_message(format!("Updating {}", self.info.name));
+            pb
+        };
 
         let mut callbacks = RemoteCallbacks::new();
         callbacks.transfer_progress(|_stats| {
@@ -77,7 +95,9 @@ impl GitSource {
 
         remote.fetch(&["main", "master"], Some(&mut fetch_opts), None)?;
 
-        pb.finish_with_message(format!("Updated {}", self.info.name));
+        if !self.silent {
+            pb.finish_with_message(format!("Updated {}", self.info.name));
+        }
         Ok(())
     }
 }

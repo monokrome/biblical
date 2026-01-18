@@ -1,11 +1,12 @@
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Paragraph},
     Frame,
 };
 
+use super::styles;
 use crate::tui::App;
 
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -16,50 +17,35 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     let mut lines: Vec<Line> = Vec::new();
 
-    // Word text (large)
+    // Word text
     lines.push(Line::from(vec![Span::styled(
         &word.text,
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
+        styles::header().add_modifier(Modifier::BOLD),
     )]));
     lines.push(Line::from(""));
 
     // Transliteration
     if let Some(ref translit) = word.transliteration {
-        lines.push(Line::from(vec![
-            Span::styled("Transliteration: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(translit, Style::default().fg(Color::Cyan)),
-        ]));
+        lines.push(labeled_line("Transliteration: ", translit, styles::link()));
     }
 
     // Lemma
     if let Some(ref lemma) = word.lemma {
-        lines.push(Line::from(vec![
-            Span::styled("Lemma: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                lemma,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]));
+        lines.push(labeled_line(
+            "Lemma: ",
+            lemma,
+            styles::gloss().add_modifier(Modifier::ITALIC),
+        ));
     }
 
     // Strong's number
     if let Some(ref strongs) = word.strongs {
-        lines.push(Line::from(vec![
-            Span::styled("Strong's: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(strongs, Style::default().fg(Color::Green)),
-        ]));
+        lines.push(labeled_line("Strong's: ", strongs, styles::success()));
     }
 
     // Gloss
     if let Some(ref gloss) = word.gloss {
-        lines.push(Line::from(vec![
-            Span::styled("Gloss: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(gloss, Style::default().fg(Color::White)),
-        ]));
+        lines.push(labeled_line("Gloss: ", gloss, styles::normal()));
     }
 
     // Morphology
@@ -68,72 +54,36 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![Span::styled(
                 "Morphology",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+                styles::morphology().add_modifier(Modifier::BOLD),
             )]));
 
-            lines.push(Line::from(vec![
-                Span::styled("Part of Speech: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{:?}", morph.part_of_speech),
-                    Style::default().fg(Color::White),
-                ),
-            ]));
+            lines.push(morph_line("Part of Speech", format!("{:?}", morph.part_of_speech)));
 
             if let Some(person) = &morph.person {
-                lines.push(Line::from(vec![
-                    Span::styled("Person: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", person), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Person", format!("{:?}", person)));
             }
-
             if let Some(number) = &morph.number {
-                lines.push(Line::from(vec![
-                    Span::styled("Number: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", number), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Number", format!("{:?}", number)));
             }
-
             if let Some(gender) = &morph.gender {
-                lines.push(Line::from(vec![
-                    Span::styled("Gender: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", gender), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Gender", format!("{:?}", gender)));
             }
-
             if let Some(tense) = &morph.tense {
-                lines.push(Line::from(vec![
-                    Span::styled("Tense: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", tense), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Tense", format!("{:?}", tense)));
             }
-
             if let Some(voice) = &morph.voice {
-                lines.push(Line::from(vec![
-                    Span::styled("Voice: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", voice), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Voice", format!("{:?}", voice)));
             }
-
             if let Some(mood) = &morph.mood {
-                lines.push(Line::from(vec![
-                    Span::styled("Mood: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", mood), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Mood", format!("{:?}", mood)));
             }
-
             if let Some(case) = &morph.case {
-                lines.push(Line::from(vec![
-                    Span::styled("Case: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", case), Style::default().fg(Color::White)),
-                ]));
+                lines.push(morph_line("Case", format!("{:?}", case)));
             }
-
             if let Some(stem) = &morph.hebrew_stem {
                 lines.push(Line::from(vec![
-                    Span::styled("Stem: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{:?}", stem), Style::default().fg(Color::Yellow)),
+                    Span::styled("Stem: ", styles::muted()),
+                    Span::styled(format!("{:?}", stem), styles::emphasis()),
                 ]));
             }
         }
@@ -143,19 +93,31 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "* = concordance | v = exit word mode",
-        Style::default().fg(Color::DarkGray),
+        styles::muted(),
     )]));
 
-    let paragraph =
-        Paragraph::new(lines).block(Block::default().title("Word Details"));
-
+    let paragraph = Paragraph::new(lines).block(Block::default().title("Word Details"));
     frame.render_widget(paragraph, area);
+}
+
+fn labeled_line<'a>(label: &'a str, value: &'a str, value_style: ratatui::style::Style) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(label, styles::muted()),
+        Span::styled(value, value_style),
+    ])
+}
+
+fn morph_line(label: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{}: ", label), styles::muted()),
+        Span::styled(value, styles::normal()),
+    ])
 }
 
 fn render_empty(frame: &mut Frame, area: Rect) {
     let paragraph = Paragraph::new("Select a word with 'v' or Enter")
         .block(Block::default().title("Word Details"))
-        .style(Style::default().fg(Color::DarkGray));
+        .style(styles::muted());
 
     frame.render_widget(paragraph, area);
 }

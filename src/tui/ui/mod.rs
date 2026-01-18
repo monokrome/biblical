@@ -2,8 +2,10 @@ mod book_list;
 mod command;
 mod download;
 mod notes;
+mod panel;
 mod reader;
 mod study_notes;
+pub mod styles;
 mod word_detail;
 
 use ratatui::{
@@ -14,12 +16,6 @@ use ratatui::{
 use super::{App, Mode};
 
 pub fn render(app: &mut App, frame: &mut Frame) {
-    // Download mode is a full-screen overlay
-    if app.mode == Mode::Download {
-        render_with_download_overlay(app, frame);
-        return;
-    }
-
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -29,7 +25,16 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         .split(frame.area());
 
     // Render main content area (full width, no sidebar)
-    if app.show_notes {
+    if app.mode == Mode::Download {
+        // Split for download panel (on the left)
+        let reader_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(chunks[0]);
+
+        download::render(app, frame, reader_chunks[0]);
+        reader::render(app, frame, reader_chunks[1]);
+    } else if app.show_notes {
         // Split for notes panel
         let reader_chunks = Layout::default()
             .direction(Direction::Horizontal)
@@ -121,18 +126,4 @@ fn render_concordance(app: &App, frame: &mut Frame, area: Rect) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     frame.render_widget(list, area);
-}
-
-fn render_with_download_overlay(app: &mut App, frame: &mut Frame) {
-    // First render the normal UI as background
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(frame.area());
-
-    reader::render(app, frame, chunks[0]);
-    command::render(app, frame, chunks[1]);
-
-    // Then render the download overlay on top
-    download::render(app, frame, frame.area());
 }

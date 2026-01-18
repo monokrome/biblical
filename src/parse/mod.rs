@@ -1,3 +1,4 @@
+mod book_mappings;
 mod byzantine;
 mod csv;
 mod gloss;
@@ -6,6 +7,7 @@ mod lxx;
 mod nag_hammadi;
 mod osis;
 mod translation;
+pub mod xml_utils;
 
 pub use byzantine::ByzantineParser;
 pub use self::csv::CsvParser;
