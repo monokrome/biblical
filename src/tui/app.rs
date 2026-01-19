@@ -1,19 +1,17 @@
 use anyhow::Result;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config::Config;
-use crate::model::{Book, BookId, Reference};
+use crate::model::{Book, Reference};
 use crate::notes::{Note, NoteIndex};
-use crate::parse::{ByzantineParser, GlossIndex, LxxParser, NagHammadiParser, OsisParser, Parser, TaggedTranslationIndex, TaggedVerse, TranslationIndex};
-use crate::sources::{self, GitSource, Source, SourceInfo};
+use crate::parse::{GlossIndex, TaggedTranslationIndex, TaggedVerse, TranslationIndex};
+use crate::tui::download::DownloadManager;
 use crate::tui::event::EventHandler;
-use crate::tui::keybindings::{Action, InputStyle, KeyHandler};
+use crate::tui::input::{Action, InputStyle, KeyHandler};
+use crate::tui::loading;
 
-// Display is controlled by separate boolean settings:
-// - show_translation: whether to show English text
-// - show_original: whether to show Hebrew/original text
-// - show_gloss: when translation is on, word-by-word (true) vs sentence (false)
+pub use crate::tui::download::DownloadSourceState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -21,33 +19,9 @@ pub enum Mode {
     Command,
     Search,
     WordSelect,
-    Visual, // Visual mode for selecting verse ranges
+    Visual,
     Download,
     BookList,
-}
-
-/// State for a downloadable source in the download manager
-#[derive(Debug, Clone)]
-pub struct DownloadSourceState {
-    pub info: SourceInfo,
-    pub cached: bool,
-    pub selected: bool,
-    pub downloading: bool,
-    pub progress: Option<u8>,
-    pub error: Option<String>,
-}
-
-impl DownloadSourceState {
-    fn new(info: SourceInfo, cached: bool) -> Self {
-        Self {
-            info,
-            cached,
-            selected: false,
-            downloading: false,
-            progress: None,
-            error: None,
-        }
-    }
 }
 
 pub struct App {
@@ -61,7 +35,7 @@ pub struct App {
     pub verse_index: usize,
     pub word_index: usize,
     pub scroll_offset: usize,
-    pub visible_height: usize, // Set during render to enable auto-scroll
+    pub visible_height: usize,
 
     // Book list popup state
     pub book_list_index: usize,
@@ -91,49 +65,47 @@ pub struct App {
     // Display options
     pub show_morphology: bool,
     pub show_strongs: bool,
-    pub show_translation: bool, // Show English text
-    pub show_original: bool,    // Show Hebrew/original text
-    pub show_gloss: bool,       // Word-by-word (true) vs sentence translation (false)
+    pub show_translation: bool,
+    pub show_original: bool,
+    pub show_gloss: bool,
 
     // Gloss data
     pub gloss_index: GlossIndex,
 
     // Translation data
     pub translation_index: TranslationIndex,
-    pub tagged_translation_index: TaggedTranslationIndex, // KJV with per-word Strong's
-    pub translation_version: String, // Current version name (e.g., "kjv", "s-pat-m-mey")
+    pub tagged_translation_index: TaggedTranslationIndex,
+    pub translation_version: String,
 
     // Notes
     pub notes_index: NoteIndex,
     pub show_notes: bool,
 
-    // Study notes (translator notes, alternate readings)
+    // Study notes
     pub show_study_notes: bool,
-    pub show_alternate_inline: bool, // Show alternate readings inline in text
+    pub show_alternate_inline: bool,
 
-    // Preview settings (shared across features)
+    // Preview settings
     pub previews_enabled: bool,
-    pub preview_mode_panel: bool, // true = panel, false = popup
+    pub preview_mode_panel: bool,
 
     // Download manager
-    pub download_sources: Vec<DownloadSourceState>,
-    pub download_selected: usize,
-    lib_dir: PathBuf,
+    pub download_manager: DownloadManager,
 
-    // Key handler - pub for status line display
+    // Key handler
     pub key_handler: KeyHandler,
 }
 
 impl App {
     pub fn new(lib_dir: &Path) -> Result<Self> {
         let config = Config::load_sync();
-        let books = Self::load_books(lib_dir)?;
+        let books = loading::load_books(lib_dir)?;
         let concordance = Self::build_concordance(&books);
-        let gloss_index = Self::load_glosses(lib_dir);
+        let gloss_index = loading::load_glosses(lib_dir);
         let translation_index = TranslationIndex::load(lib_dir);
         let tagged_translation_index = TaggedTranslationIndex::load(lib_dir);
-        let notes_index = Self::load_notes(lib_dir);
-        let download_sources = Self::init_download_sources(lib_dir);
+        let notes_index = loading::load_notes(lib_dir);
+        let download_manager = DownloadManager::new(lib_dir);
 
         Ok(Self {
             running: true,
@@ -145,7 +117,7 @@ impl App {
             verse_index: 0,
             word_index: 0,
             scroll_offset: 0,
-            visible_height: 20, // Will be updated during render
+            visible_height: 20,
 
             book_list_index: 0,
 
@@ -168,15 +140,15 @@ impl App {
 
             show_morphology: false,
             show_strongs: false,
-            show_translation: true,  // Default to showing English
-            show_original: false,    // Default to not showing Hebrew interlinear
-            show_gloss: false,       // Default to sentence translation (normal Bible reading)
+            show_translation: true,
+            show_original: false,
+            show_gloss: false,
 
             gloss_index,
 
             translation_index,
             tagged_translation_index,
-            translation_version: "kjv".to_string(), // Default to KJV
+            translation_version: "kjv".to_string(),
 
             notes_index,
             show_notes: false,
@@ -187,114 +159,10 @@ impl App {
             previews_enabled: config.previews,
             preview_mode_panel: config.preview_mode == crate::config::PreviewMode::Panel,
 
-            download_sources,
-            download_selected: 0,
-            lib_dir: lib_dir.to_path_buf(),
+            download_manager,
 
             key_handler: KeyHandler::with_style(config.input_style),
         })
-    }
-
-    fn init_download_sources(lib_dir: &Path) -> Vec<DownloadSourceState> {
-        sources::all_sources()
-            .into_iter()
-            .map(|info| {
-                let cached = lib_dir.join(&info.name).join(".git").exists();
-                DownloadSourceState::new(info, cached)
-            })
-            .collect()
-    }
-
-    fn load_books(lib_dir: &Path) -> Result<Vec<Book>> {
-        // Use HashMap for deduplication - first source wins for each BookId
-        let mut book_map: HashMap<BookId, Book> = HashMap::new();
-
-        // Load Hebrew Bible from OSHB (primary OT source)
-        let oshb_path = lib_dir.join("oshb/wlc");
-        if oshb_path.exists() {
-            let parser = OsisParser::new();
-            match parser.parse_directory(&oshb_path) {
-                Ok(parsed) => {
-                    tracing::info!("Loaded {} OT books from OSHB", parsed.len());
-                    for book in parsed {
-                        book_map.entry(book.id).or_insert(book);
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to load OSHB: {}", e),
-            }
-        }
-
-        // Load Greek NT from Byzantine (primary NT source)
-        let byzantine_parser = ByzantineParser::new();
-        match byzantine_parser.parse_directory(lib_dir) {
-            Ok(parsed) => {
-                tracing::info!("Loaded {} NT books from Byzantine", parsed.len());
-                for book in parsed {
-                    book_map.entry(book.id).or_insert(book);
-                }
-            }
-            Err(e) => tracing::warn!("Failed to load Byzantine: {}", e),
-        }
-
-        // Load LXX (Septuagint) - adds deuterocanonical books not in OSHB
-        let lxx_parser = LxxParser::new();
-        match lxx_parser.parse_directory(lib_dir) {
-            Ok(parsed) => {
-                let before = book_map.len();
-                for book in parsed {
-                    book_map.entry(book.id).or_insert(book);
-                }
-                tracing::info!("Added {} books from LXX", book_map.len() - before);
-            }
-            Err(e) => tracing::warn!("Failed to load LXX: {}", e),
-        }
-
-        // Load Nag Hammadi texts
-        let nh_parser = NagHammadiParser::new();
-        match nh_parser.parse_directory(lib_dir) {
-            Ok(parsed) => {
-                tracing::info!("Loaded {} Nag Hammadi texts", parsed.len());
-                for book in parsed {
-                    book_map.entry(book.id).or_insert(book);
-                }
-            }
-            Err(e) => tracing::warn!("Failed to load Nag Hammadi: {}", e),
-        }
-
-        // Extract and sort chronologically
-        let mut books: Vec<Book> = book_map.into_values().collect();
-        books.sort_by_key(|b| book_order(&b.id));
-
-        tracing::info!("Total: {} unique books", books.len());
-        Ok(books)
-    }
-
-    fn load_glosses(lib_dir: &Path) -> GlossIndex {
-        let gloss_path = lib_dir.join("open-hebrew-bible/BHSA-with-extended-features.csv.zip");
-        if gloss_path.exists() {
-            match GlossIndex::load_from_zip(&gloss_path) {
-                Ok(index) => {
-                    tracing::info!("Loaded {} glosses", index.len());
-                    return index;
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to load glosses: {}", e);
-                }
-            }
-        }
-        GlossIndex::new()
-    }
-
-    fn load_notes(_lib_dir: &Path) -> NoteIndex {
-        // Notes are stored relative to the binary/working directory, not lib_dir
-        let notes_path = Path::new("notes");
-        if notes_path.exists() {
-            let index = crate::notes::load_notes(notes_path);
-            tracing::info!("Loaded {} notes", index.len());
-            index
-        } else {
-            NoteIndex::default()
-        }
     }
 
     fn build_concordance(books: &[Book]) -> HashMap<String, Vec<Reference>> {
@@ -311,23 +179,14 @@ impl App {
                             word_idx as u16,
                         );
 
-                        // Index by lemma if available
                         if let Some(ref lemma) = word.lemma {
-                            concordance
-                                .entry(lemma.clone())
-                                .or_default()
-                                .push(reference.clone());
+                            concordance.entry(lemma.clone()).or_default().push(reference.clone());
                         }
 
-                        // Index by Strong's number
                         if let Some(ref strongs) = word.strongs {
-                            concordance
-                                .entry(strongs.clone())
-                                .or_default()
-                                .push(reference.clone());
+                            concordance.entry(strongs.clone()).or_default().push(reference.clone());
                         }
 
-                        // Index by lowercase text
                         let text_key = word.text.to_lowercase();
                         concordance.entry(text_key).or_default().push(reference);
                     }
@@ -342,7 +201,6 @@ impl App {
         if let Some(event) = events.next()? {
             if let crossterm::event::Event::Key(key) = event {
                 let action = self.key_handler.handle(key, self.mode);
-                // Only consume count when we have an actual action
                 if action != Action::None {
                     let count = self.key_handler.take_count();
                     self.execute_action_with_count(action, count);
@@ -352,19 +210,25 @@ impl App {
         Ok(())
     }
 
-    /// Get input style for display
     pub fn input_style(&self) -> InputStyle {
         self.key_handler.input_style
     }
 
-    /// Set input style
     pub fn set_input_style(&mut self, style: InputStyle) {
         self.key_handler.input_style = style;
     }
 
-    /// Get pending key display for status line
     pub fn pending_keys(&self) -> String {
         self.key_handler.pending_display()
+    }
+
+    // Expose download_sources for UI rendering
+    pub fn download_sources(&self) -> &[DownloadSourceState] {
+        &self.download_manager.sources
+    }
+
+    pub fn download_selected(&self) -> usize {
+        self.download_manager.selected
     }
 
     fn execute_action_with_count(&mut self, action: Action, count: u32) {
@@ -372,56 +236,16 @@ impl App {
             Action::Quit => self.running = false,
 
             // Navigation with count support
-            Action::NextVerse => {
-                for _ in 0..count {
-                    self.next_verse();
-                }
-            }
-            Action::PrevVerse => {
-                for _ in 0..count {
-                    self.prev_verse();
-                }
-            }
-            Action::NextChapter => {
-                for _ in 0..count {
-                    self.next_chapter();
-                }
-            }
-            Action::PrevChapter => {
-                for _ in 0..count {
-                    self.prev_chapter();
-                }
-            }
-            Action::NextBook => {
-                for _ in 0..count {
-                    self.next_book();
-                }
-            }
-            Action::PrevBook => {
-                for _ in 0..count {
-                    self.prev_book();
-                }
-            }
-            Action::NextWord => {
-                for _ in 0..count {
-                    self.next_word();
-                }
-            }
-            Action::PrevWord => {
-                for _ in 0..count {
-                    self.prev_word();
-                }
-            }
-            Action::ScrollDown => {
-                for _ in 0..count {
-                    self.scroll_down();
-                }
-            }
-            Action::ScrollUp => {
-                for _ in 0..count {
-                    self.scroll_up();
-                }
-            }
+            Action::NextVerse => (0..count).for_each(|_| self.next_verse()),
+            Action::PrevVerse => (0..count).for_each(|_| self.prev_verse()),
+            Action::NextChapter => (0..count).for_each(|_| self.next_chapter()),
+            Action::PrevChapter => (0..count).for_each(|_| self.prev_chapter()),
+            Action::NextBook => (0..count).for_each(|_| self.next_book()),
+            Action::PrevBook => (0..count).for_each(|_| self.prev_book()),
+            Action::NextWord => (0..count).for_each(|_| self.next_word()),
+            Action::PrevWord => (0..count).for_each(|_| self.prev_word()),
+            Action::ScrollDown => (0..count).for_each(|_| self.scroll_down()),
+            Action::ScrollUp => (0..count).for_each(|_| self.scroll_up()),
 
             Action::FirstVerse => self.first_verse(),
             Action::LastVerse => self.last_verse(),
@@ -476,14 +300,14 @@ impl App {
             Action::YankReference => self.yank_reference(),
             Action::YankVerseText => self.yank_verse_text(),
 
-            // Download manager (opened via :download command)
-            Action::CloseDownload => self.close_download(),
-            Action::DownloadNext => self.download_next(),
-            Action::DownloadPrev => self.download_prev(),
-            Action::DownloadToggle => self.download_toggle(),
-            Action::DownloadStart => self.download_start(),
-            Action::DownloadAll => self.download_all(),
-            Action::DownloadSelectAll => self.download_select_all(),
+            // Download manager
+            Action::CloseDownload => self.mode = Mode::Normal,
+            Action::DownloadNext => self.download_manager.next(),
+            Action::DownloadPrev => self.download_manager.prev(),
+            Action::DownloadToggle => self.download_manager.toggle(),
+            Action::DownloadStart => self.download_manager.download_selected(),
+            Action::DownloadAll => self.download_manager.download_all(),
+            Action::DownloadSelectAll => self.download_manager.select_all(),
             Action::None => {}
         }
     }
@@ -597,24 +421,15 @@ impl App {
         self.scroll_offset = self.scroll_offset.saturating_sub(1);
     }
 
-    /// Ensure the current verse is visible by adjusting scroll_offset
     fn ensure_verse_visible(&mut self) {
-        // Header takes 2 lines (title + blank line)
         let header_lines = 2;
-        // Verse N is at line (header_lines + verse_index)
         let verse_line = header_lines + self.verse_index;
-
-        // Visible window: scroll_offset to (scroll_offset + visible_height - 1)
         let visible_end = self.scroll_offset + self.visible_height;
-
-        // Keep margin from edges
         let margin = 2;
 
         if verse_line < self.scroll_offset + margin {
-            // Verse is above visible area (or too close to top)
             self.scroll_offset = verse_line.saturating_sub(margin);
         } else if verse_line + margin >= visible_end {
-            // Verse is below visible area (or too close to bottom)
             self.scroll_offset = (verse_line + margin + 1).saturating_sub(self.visible_height);
         }
     }
@@ -645,9 +460,6 @@ impl App {
         } else {
             self.mode = Mode::WordSelect;
             self.word_index = 0;
-
-            // In sentence mode, switch to gloss mode so individual words are visible
-            // This allows the user to see which word is selected
             if self.show_translation && !self.show_gloss {
                 self.show_gloss = true;
             }
@@ -697,7 +509,6 @@ impl App {
     }
 
     fn copy_to_clipboard(&self, text: &str) {
-        // Use OSC 52 escape sequence for clipboard (works in most modern terminals)
         use std::io::Write;
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text);
         let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x07", encoded);
@@ -727,12 +538,8 @@ impl App {
     }
 
     fn toggle_translation_version(&mut self) {
-        // Cycle to next available version for current book
         if let Some(book) = self.current_book() {
-            if let Some(next) = self
-                .translation_index
-                .next_version(&self.translation_version, book.id)
-            {
+            if let Some(next) = self.translation_index.next_version(&self.translation_version, book.id) {
                 self.translation_version = next.to_string();
             }
         }
@@ -742,7 +549,9 @@ impl App {
         match self.mode {
             Mode::Command => {
                 self.execute_command();
-                self.mode = Mode::Normal;
+                if self.mode == Mode::Command {
+                    self.mode = Mode::Normal;
+                }
             }
             Mode::Search => {
                 self.execute_search();
@@ -752,7 +561,6 @@ impl App {
                 self.show_word_concordance();
             }
             Mode::Visual => {
-                // Yank selected range and return to normal
                 self.yank_visual_selection();
                 self.mode = Mode::Normal;
             }
@@ -764,7 +572,6 @@ impl App {
     }
 
     fn handle_cancel(&mut self) {
-        // Clear visual selection if in visual mode
         if self.mode == Mode::Visual {
             self.visual_start = None;
             self.visual_end = None;
@@ -775,7 +582,6 @@ impl App {
     }
 
     fn yank_visual_selection(&mut self) {
-        // For now, yank the current verse. Full range selection TBD.
         if let Some(verse) = self.current_verse() {
             let text = verse.plain_text();
             self.copy_to_clipboard(&text);
@@ -819,25 +625,18 @@ impl App {
         let args: Vec<&str> = parts.collect();
 
         match verb {
-            // Navigation
             "e" | "edit" => {
                 let ref_str = args.join(" ");
                 if let Ok(reference) = ref_str.parse::<Reference>() {
                     self.goto_reference(&reference);
                 }
             }
-
-            // Quit
             "q" | "quit" => self.running = false,
-
-            // Display toggles
             "morph" => self.show_morphology = !self.show_morphology,
             "strongs" | "s" => {
                 if args.is_empty() {
-                    // Toggle Strong's display
                     self.show_strongs = !self.show_strongs;
                 } else {
-                    // Search for Strong's number (e.g., :strongs G3056 or :s H1234)
                     let strongs_num = args[0].to_uppercase();
                     self.search_strongs(&strongs_num);
                 }
@@ -849,8 +648,6 @@ impl App {
                 self.show_translation = true;
                 self.show_original = true;
             }
-
-            // Translation versions
             "kjv" => self.translation_version = "kjv".to_string(),
             "web" => self.translation_version = "web".to_string(),
             "version" | "v" => {
@@ -865,17 +662,10 @@ impl App {
                     tracing::info!("Available versions for {}: {:?}", book.title, versions);
                 }
             }
-
-            // Managers
             "download" | "dl" => self.open_download(),
-
-            // Input style
             "vi" => self.key_handler.input_style = InputStyle::Vi,
             "simple" | "easy" => self.key_handler.input_style = InputStyle::Simple,
-
-            // Debug
             "marks" => tracing::info!("Marks: currently stored in key_handler"),
-
             _ => {}
         }
     }
@@ -937,12 +727,10 @@ impl App {
         self.concordance_word = Some(strongs.to_string());
         self.show_concordance = true;
 
-        // Also populate search results for n/N navigation
         if let Some(refs) = self.concordance.get(strongs) {
             self.search_results = refs.clone();
             self.search_index = 0;
 
-            // Jump to first result
             if let Some(first) = refs.first().cloned() {
                 self.goto_reference(&first);
             }
@@ -1001,6 +789,12 @@ impl App {
         }
     }
 
+    fn open_download(&mut self) {
+        self.download_manager.refresh_cache_status();
+        self.download_manager.reset_selection();
+        self.mode = Mode::Download;
+    }
+
     // Accessors
     pub fn current_book(&self) -> Option<&Book> {
         self.books.get(self.book_index)
@@ -1024,36 +818,24 @@ impl App {
     }
 
     pub fn concordance_results(&self) -> Option<&Vec<Reference>> {
-        self.concordance_word
-            .as_ref()
-            .and_then(|w| self.concordance.get(w))
+        self.concordance_word.as_ref().and_then(|w| self.concordance.get(w))
     }
 
-    /// Get the gloss for a word at a specific position in the current book
-    pub fn get_gloss(
-        &self,
-        chapter: u16,
-        verse: u16,
-        word_index: usize,
-    ) -> Option<&crate::parse::WordGloss> {
+    pub fn get_gloss(&self, chapter: u16, verse: u16, word_index: usize) -> Option<&crate::parse::WordGloss> {
         let book = self.current_book()?;
         self.gloss_index.get(book.id, chapter, verse, word_index)
     }
 
-    /// Get the sentence translation for a verse using current translation version
     pub fn get_verse_translation(&self, chapter: u16, verse: u16) -> Option<&str> {
         let book = self.current_book()?;
-        self.translation_index
-            .get(&self.translation_version, book.id, chapter, verse)
+        self.translation_index.get(&self.translation_version, book.id, chapter, verse)
     }
 
-    /// Get a tagged verse with per-word Strong's numbers (KJV only)
     pub fn get_tagged_verse(&self, chapter: u16, verse: u16) -> Option<&TaggedVerse> {
         let book = self.current_book()?;
         self.tagged_translation_index.get(book.id, chapter, verse)
     }
 
-    /// Get available translation versions for current book
     pub fn available_versions(&self) -> &[String] {
         if let Some(book) = self.current_book() {
             self.translation_index.versions_for_book(book.id)
@@ -1062,21 +844,17 @@ impl App {
         }
     }
 
-    /// Get notes for the current verse
     pub fn current_verse_notes(&self) -> Option<&Vec<Note>> {
         let book = self.current_book()?;
         let chapter = book.chapters.get(self.chapter_index)?;
         let verse = chapter.verses.get(self.verse_index)?;
-        self.notes_index
-            .get_verse_notes(book.id, chapter.number, verse.reference.verse)
+        self.notes_index.get_verse_notes(book.id, chapter.number, verse.reference.verse)
     }
 
-    /// Check if current verse has notes
     pub fn current_verse_has_notes(&self) -> bool {
         self.current_verse_notes().is_some()
     }
 
-    /// Get study notes (translator notes) for the current verse
     pub fn current_study_notes(&self) -> Option<&Vec<crate::parse::StudyNote>> {
         let book = self.current_book()?;
         let chapter = book.chapters.get(self.chapter_index)?;
@@ -1089,253 +867,11 @@ impl App {
         }
     }
 
-    /// Check if current verse has study notes
     pub fn current_verse_has_study_notes(&self) -> bool {
         self.current_study_notes().is_some()
     }
 
-    /// Get notes for a Strong's number
     pub fn get_strongs_notes(&self, strongs: &str) -> Option<&Vec<Note>> {
         self.notes_index.get_strongs_notes(strongs)
-    }
-
-    // Download manager methods
-    fn open_download(&mut self) {
-        // Refresh cache status before showing
-        for source in &mut self.download_sources {
-            source.cached = self.lib_dir.join(&source.info.name).join(".git").exists();
-        }
-        self.mode = Mode::Download;
-        self.download_selected = 0;
-    }
-
-    fn close_download(&mut self) {
-        self.mode = Mode::Normal;
-    }
-
-    fn download_next(&mut self) {
-        if self.download_selected + 1 < self.download_sources.len() {
-            self.download_selected += 1;
-        }
-    }
-
-    fn download_prev(&mut self) {
-        if self.download_selected > 0 {
-            self.download_selected -= 1;
-        }
-    }
-
-    fn download_toggle(&mut self) {
-        if let Some(source) = self.download_sources.get_mut(self.download_selected) {
-            if !source.cached {
-                source.selected = !source.selected;
-            }
-        }
-    }
-
-    fn download_select_all(&mut self) {
-        let any_unselected = self
-            .download_sources
-            .iter()
-            .any(|s| !s.cached && !s.selected);
-
-        for source in &mut self.download_sources {
-            if !source.cached {
-                source.selected = any_unselected;
-            }
-        }
-    }
-
-    fn download_start(&mut self) {
-        // Download only selected sources
-        let to_download: Vec<_> = self
-            .download_sources
-            .iter()
-            .filter(|s| s.selected && !s.cached)
-            .map(|s| s.info.clone())
-            .collect();
-
-        for info in to_download {
-            self.do_download(&info);
-        }
-    }
-
-    fn download_all(&mut self) {
-        // Download all uncached sources
-        let to_download: Vec<_> = self
-            .download_sources
-            .iter()
-            .filter(|s| !s.cached)
-            .map(|s| s.info.clone())
-            .collect();
-
-        for info in to_download {
-            self.do_download(&info);
-        }
-    }
-
-    fn do_download(&mut self, info: &SourceInfo) {
-        let dest = self.lib_dir.join(&info.name);
-        let git_source = GitSource::new(info.clone());
-
-        // Mark as downloading
-        if let Some(source) = self
-            .download_sources
-            .iter_mut()
-            .find(|s| s.info.name == info.name)
-        {
-            source.downloading = true;
-            source.error = None;
-        }
-
-        // Perform download (blocking)
-        match git_source.fetch(&dest) {
-            Ok(()) => {
-                if let Some(source) = self
-                    .download_sources
-                    .iter_mut()
-                    .find(|s| s.info.name == info.name)
-                {
-                    source.cached = true;
-                    source.selected = false;
-                    source.downloading = false;
-                }
-                tracing::info!("Downloaded {}", info.name);
-            }
-            Err(e) => {
-                if let Some(source) = self
-                    .download_sources
-                    .iter_mut()
-                    .find(|s| s.info.name == info.name)
-                {
-                    source.downloading = false;
-                    source.error = Some(e.to_string());
-                }
-                tracing::error!("Failed to download {}: {}", info.name, e);
-            }
-        }
-    }
-}
-
-fn book_order(id: &BookId) -> u8 {
-    match id {
-        BookId::Genesis => 1,
-        BookId::Exodus => 2,
-        BookId::Leviticus => 3,
-        BookId::Numbers => 4,
-        BookId::Deuteronomy => 5,
-        BookId::Joshua => 6,
-        BookId::Judges => 7,
-        BookId::Ruth => 8,
-        BookId::Samuel1 => 9,
-        BookId::Samuel2 => 10,
-        BookId::Kings1 => 11,
-        BookId::Kings2 => 12,
-        BookId::Chronicles1 => 13,
-        BookId::Chronicles2 => 14,
-        BookId::Ezra => 15,
-        BookId::Nehemiah => 16,
-        BookId::Esther => 17,
-        BookId::Job => 18,
-        BookId::Psalms => 19,
-        BookId::Proverbs => 20,
-        BookId::Ecclesiastes => 21,
-        BookId::SongOfSolomon => 22,
-        BookId::Isaiah => 23,
-        BookId::Jeremiah => 24,
-        BookId::Lamentations => 25,
-        BookId::Ezekiel => 26,
-        BookId::Daniel => 27,
-        BookId::Hosea => 28,
-        BookId::Joel => 29,
-        BookId::Amos => 30,
-        BookId::Obadiah => 31,
-        BookId::Jonah => 32,
-        BookId::Micah => 33,
-        BookId::Nahum => 34,
-        BookId::Habakkuk => 35,
-        BookId::Zephaniah => 36,
-        BookId::Haggai => 37,
-        BookId::Zechariah => 38,
-        BookId::Malachi => 39,
-
-        // New Testament (starting at 40)
-        BookId::Matthew => 40,
-        BookId::Mark => 41,
-        BookId::Luke => 42,
-        BookId::John => 43,
-        BookId::Acts => 44,
-        BookId::Romans => 45,
-        BookId::Corinthians1 => 46,
-        BookId::Corinthians2 => 47,
-        BookId::Galatians => 48,
-        BookId::Ephesians => 49,
-        BookId::Philippians => 50,
-        BookId::Colossians => 51,
-        BookId::Thessalonians1 => 52,
-        BookId::Thessalonians2 => 53,
-        BookId::Timothy1 => 54,
-        BookId::Timothy2 => 55,
-        BookId::Titus => 56,
-        BookId::Philemon => 57,
-        BookId::Hebrews => 58,
-        BookId::James => 59,
-        BookId::Peter1 => 60,
-        BookId::Peter2 => 61,
-        BookId::John1 => 62,
-        BookId::John2 => 63,
-        BookId::John3 => 64,
-        BookId::Jude => 65,
-        BookId::Revelation => 66,
-
-        // Nag Hammadi (Codex order, starting at 100)
-        BookId::PrayerOfApostlePaul => 101,
-        BookId::ApocryphonOfJames => 102,
-        BookId::GospelOfTruth => 103,
-        BookId::TreatiseOnResurrection => 104,
-        BookId::TripartiteTractate => 105,
-        BookId::ApocryphonOfJohn => 106,
-        BookId::GospelOfThomas => 107,
-        BookId::GospelOfPhilip => 108,
-        BookId::HypostasisOfArchons => 109,
-        BookId::OnOriginOfWorld => 110,
-        BookId::ExegesisOnSoul => 111,
-        BookId::BookOfThomasContender => 112,
-        BookId::GospelOfEgyptians => 113,
-        BookId::EugnostosBlessed => 114,
-        BookId::SophiaOfJesusChrist => 115,
-        BookId::DialogueOfSavior => 116,
-        BookId::ApocalypseOfPaul => 117,
-        BookId::FirstApocalypseOfJames => 118,
-        BookId::SecondApocalypseOfJames => 119,
-        BookId::ApocalypseOfAdam => 120,
-        BookId::ActsOfPeterTwelveApostles => 121,
-        BookId::ThunderPerfectMind => 122,
-        BookId::AuthoritativeTeaching => 123,
-        BookId::ConceptOfGreatPower => 124,
-        BookId::DiscourseOnEighthNinth => 125,
-        BookId::PrayerOfThanksgiving => 126,
-        BookId::AsclepiusExcerpt => 127,
-        BookId::ParaphraseOfShem => 128,
-        BookId::SecondTreatiseGreatSeth => 129,
-        BookId::ApocalypseOfPeter => 130,
-        BookId::TeachingsOfSilvanus => 131,
-        BookId::ThreeStelesSeth => 132,
-        BookId::Zostrianos => 133,
-        BookId::LetterOfPeterToPhilip => 134,
-        BookId::Melchizedek => 135,
-        BookId::ThoughtOfNorea => 136,
-        BookId::TestimonyOfTruth => 137,
-        BookId::Marsanes => 138,
-        BookId::InterpretationOfKnowledge => 139,
-        BookId::ValentinianExposition => 140,
-        BookId::Allogenes => 141,
-        BookId::Hypsiphrone => 142,
-        BookId::SentencesOfSextus => 143,
-        BookId::TrimorphicProtennoia => 144,
-        BookId::GospelOfMary => 150,
-        BookId::PistisSOphia => 151,
-
-        _ => 200,
     }
 }

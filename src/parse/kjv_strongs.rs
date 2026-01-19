@@ -9,6 +9,7 @@ use std::path::Path;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use super::xml_utils::{parse_chapter_from_osis_id, parse_verse_from_osis_id};
 use super::Result;
 use crate::model::BookId;
 
@@ -341,26 +342,6 @@ fn osis_id_to_book(osis_id: &str) -> Option<BookId> {
         "Jude" => Some(BookId::Jude),
         "Rev" => Some(BookId::Revelation),
         _ => None,
-    }
-}
-
-/// Parse chapter number from OSIS ID like "Gen.1"
-fn parse_chapter_from_osis_id(osis_id: &str) -> Option<u16> {
-    let parts: Vec<&str> = osis_id.split('.').collect();
-    if parts.len() >= 2 {
-        parts[1].parse().ok()
-    } else {
-        None
-    }
-}
-
-/// Parse verse number from OSIS ID like "Gen.1.1"
-fn parse_verse_from_osis_id(osis_id: &str) -> Option<u16> {
-    let parts: Vec<&str> = osis_id.split('.').collect();
-    if parts.len() >= 3 {
-        parts[2].parse().ok()
-    } else {
-        None
     }
 }
 
